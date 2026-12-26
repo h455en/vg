@@ -1,12 +1,12 @@
 """
         //////////////////  SKYSCRAPY /////////////////////////////
-        Scrapes event data and updates to https://jsonhosting.com/
+        Scrapes event data and publishes it to a GitHub Gist
 """
 
-import time
 import os
 import re
 import json
+import time
 import requests
 from datetime import datetime
 from collections import defaultdict
@@ -17,16 +17,10 @@ from playwright.sync_api import sync_playwright
 # /////////////////// CONFIGURATION
 # =================================================================
 
-# --- JSONHOSTING CONFIG ---
-# Rate limited to 100 requests/hour per IP • Max 1MB per JSON • No auth needed for GET
-JSON_URL = "https://jsonhosting.com/api/json/c3cdf9e5"   # JSONHosting API URL
-EDIT_KEY = "01d3d54c95b3039f1758f48e7473dae365f00b03be449da84bd5d0fc237e894e" #os.getenv("EDIT_KEY")     # stored as GitHub secret
+GIST_ID = os.environ.get("GIST_ID")
+GIST_TOKEN = os.environ.get("GIST_TOKEN")   # never hardcode this
+GIST_FILENAME = "events.json"
 
-# --- SCRAPING CONFIG ---
-YEAR = "2025"
-MIN_DATE = f"{YEAR}-11-10"
-MAX_DATE = f"{YEAR}-12-31"
-#MASTER_URL = f"https://vide-greniers.org/evenements/Ile-de-France?min=2025-11-22&max=2025-12-28&tags%5B0%5D=1"
 MASTER_URL = os.environ.get("MASTER_URL")
 
 # --- LOCALE ---
@@ -38,69 +32,62 @@ MONTH_FR = {
 }
 
 # ============================================
-# JSONHOSTING API HANDLER 
+# GITHUB GIST HANDLER
 # ============================================
-def update_jsonhosting(json_url: str, edit_key: str, data: dict) -> bool:
-    payload = json.dumps(data, ensure_ascii=False)
 
-    with open("events.json", "w", encoding="utf-8") as f:
-        f.write(payload)
+def update_gist(data: dict, retries: int = 3, delay: int = 5) -> bool:
+    content = json.dumps(data, ensure_ascii=False, indent=2)
 
+    # Local copy, so a failed upload doesn't lose the scrape
+    with open(GIST_FILENAME, "w", encoding="utf-8") as f:
+        f.write(content)
+
+    url = f"https://api.github.com/gists/{GIST_ID}"
     headers = {
-        "X-Edit-Key": edit_key,
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "User-Agent": "SkyScrapy/1.0",
+        "Authorization": f"Bearer {GIST_TOKEN}",
+        "Accept": "application/vnd.github+json",
     }
+    payload = {"files": {GIST_FILENAME: {"content": content}}}
 
-    try:
-        response = requests.patch(json_url, headers=headers,
-                                  data=payload.encode("utf-8"), timeout=15)
-        response.raise_for_status()
-        print("✅ Successfully updated JSON on jsonhosting.com")
-        return True
-    except requests.exceptions.RequestException as e:
-        print(f"❌ Update failed: {e}")
-        print("Data saved locally in events.json")
-        return False
+    for attempt in range(1, retries + 1):
+        try:
+            response = requests.patch(url, headers=headers, json=payload, timeout=30)
+            response.raise_for_status()
+            print("✅ Gist updated.")
+            return True
+        except requests.exceptions.RequestException as e:
+            print(f"❌ Attempt {attempt}/{retries} failed: {e}")
+            if attempt < retries:
+                time.sleep(delay)
+    return False
 
 # ===============================================
 #  DATE UTILITIES
 # ===============================================
 
 def format_date_fr(dt: datetime) -> str:
-    if not isinstance(dt, datetime):
-        return FALLBACK_DATE
-    weekday = WEEKDAY_FR[dt.weekday()]
-    month = MONTH_FR[dt.month]
-    return f"{weekday} {dt.day} {month} {dt.year}"
+    return f"{WEEKDAY_FR[dt.weekday()]} {dt.day} {MONTH_FR[dt.month]} {dt.year}"
 
 def parse_iso_date_str(s: str):
-    if not s:
-        return None
-    m = re.search(r"(\d{4})[-/](\d{2})[-/](\d{2})", s)
-    if m:
-        try:
-            return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-        except ValueError:
-            return None
-    return None
-
-def parse_fr_date_string(s: str):
-    if not s or s == FALLBACK_DATE:
-        return None
-    pattern = r"(Lundi|Mardi|Mercredi|Jeudi|Vendredi|Samedi|Dimanche)\s+(\d{1,2})\s+([A-Za-zÀ-ÿ]+)\s+(\d{4})"
-    m = re.search(pattern, s, flags=re.IGNORECASE)
+    m = re.search(r"(\d{4})[-/](\d{2})[-/](\d{2})", s or "")
     if not m:
         return None
-    day = int(m.group(2))
-    month_name = m.group(3).capitalize()
-    year = int(m.group(4))
-    month_num = next((num for num, name in MONTH_FR.items() if name.lower() == month_name.lower()), None)
+    try:
+        return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+def parse_fr_date_string(s: str):
+    pattern = r"(Lundi|Mardi|Mercredi|Jeudi|Vendredi|Samedi|Dimanche)\s+(\d{1,2})\s+([A-Za-zÀ-ÿ]+)\s+(\d{4})"
+    m = re.search(pattern, s or "", flags=re.IGNORECASE)
+    if not m:
+        return None
+    month_name = m.group(3).lower()
+    month_num = next((n for n, name in MONTH_FR.items() if name.lower() == month_name), None)
     if not month_num:
         return None
     try:
-        return datetime(year, month_num, day)
+        return datetime(int(m.group(4)), month_num, int(m.group(2)))
     except ValueError:
         return None
 
@@ -119,12 +106,10 @@ def fetch_page_content(url, wait_ms=1000):
         return html_content
 
 def extract_title(soup):
-    h1 = soup.find("h1")
-    if h1 and h1.get_text(strip=True):
-        return h1.get_text(" ", strip=True)
-    h2 = soup.find("h2")
-    if h2 and h2.get_text(strip=True):
-        return h2.get_text(" ", strip=True)
+    for tag in ("h1", "h2"):
+        el = soup.find(tag)
+        if el and el.get_text(strip=True):
+            return el.get_text(" ", strip=True)
     return "NA"
 
 def extract_exposants(soup):
@@ -144,19 +129,13 @@ def extract_address(soup):
     section = soup.find("section", attrs={"x-ref": "locationSection"})
     raw_text = section.get_text(" ", strip=True) if section else ""
     if "Accès" in raw_text and "Itinéraire" in raw_text:
-        try:
-            raw_text = raw_text.split("Accès", 1)[1].split("Itinéraire", 1)[0].strip()
-        except Exception:
-            pass
+        raw_text = raw_text.split("Accès", 1)[1].split("Itinéraire", 1)[0].strip()
     parts = [p.strip() for p in raw_text.split(",") if p.strip()]
-    if parts:
-        parts[-1] = _normalize_paris_zip(parts[-1])
-        dedup = [parts[0]]
-        for i in range(1, len(parts)):
-            if parts[i] != parts[i-1]:
-                dedup.append(parts[i])
-        return ", ".join(dedup)
-    return "NA"
+    if not parts:
+        return "NA"
+    parts[-1] = _normalize_paris_zip(parts[-1])
+    dedup = [p for i, p in enumerate(parts) if i == 0 or p != parts[i - 1]]
+    return ", ".join(dedup)
 
 def extract_ville_from_address(address: str):
     if not address or address == "NA":
@@ -165,57 +144,56 @@ def extract_ville_from_address(address: str):
     return parts[-1] if parts else "NA"
 
 def extract_date(soup):
+    pattern = r"(Lundi|Mardi|Mercredi|Jeudi|Vendredi|Samedi|Dimanche)\s+\d{1,2}\s+[A-Za-zÀ-ÿ]+\s+\d{4}"
     time_tag = soup.find("time")
     if time_tag:
         text = time_tag.get_text(" ", strip=True)
-        fr_pattern = r"(Lundi|Mardi|Mercredi|Jeudi|Vendredi|Samedi|Dimanche)\s+\d{1,2}\s+[A-Za-zÀ-ÿ]+\s+\d{4}"
-        m = re.search(fr_pattern, text, flags=re.IGNORECASE)
+        m = re.search(pattern, text, flags=re.IGNORECASE)
         if m:
             return m.group(0).strip()
-        dt_attr = time_tag.get("datetime") or text
-        dt = parse_iso_date_str(dt_attr)
+        dt = parse_iso_date_str(time_tag.get("datetime") or text)
         if dt:
             return format_date_fr(dt)
-    text = soup.get_text(" ", strip=True)
-    pattern = r"(Lundi|Mardi|Mercredi|Jeudi|Vendredi|Samedi|Dimanche)\s+\d{1,2}\s+[A-Za-zÀ-ÿ]+\s+\d{4}"
-    m = re.search(pattern, text, flags=re.IGNORECASE)
+    m = re.search(pattern, soup.get_text(" ", strip=True), flags=re.IGNORECASE)
     return m.group(0).strip() if m else FALLBACK_DATE
 
 def group_and_sort(manifs):
     grouped = defaultdict(list)
     for m in manifs:
         grouped[m["ManifDate"]].append(m)
-    def key_for_date_str(ds):
-        dt = parse_fr_date_string(ds)
-        return dt if dt else datetime.min
-    sorted_dates = sorted(grouped.keys(), key=key_for_date_str, reverse=True)
-    grouped_sorted = {d: sorted(grouped[d], key=lambda x: x.get("Exposants", -1), reverse=True) for d in sorted_dates}
-    return grouped_sorted
+    sorted_dates = sorted(grouped, key=lambda d: parse_fr_date_string(d) or datetime.min, reverse=True)
+    return {d: sorted(grouped[d], key=lambda x: x.get("Exposants", -1), reverse=True) for d in sorted_dates}
 
 # ===========================================
 # /////////////// RUN IT ////////////////
 # ===========================================
 
 def main():
+    missing = [n for n in ("MASTER_URL", "GIST_ID", "GIST_TOKEN") if not os.environ.get(n)]
+    if missing:
+        raise SystemExit(f"❌ Missing environment variables: {', '.join(missing)}")
+
     print("Starting Vide-Greniers Scraper...")
     print(f"Target URL: {MASTER_URL}")
 
-    master_html = fetch_page_content(MASTER_URL)
-    master_soup = BeautifulSoup(master_html, "html.parser")
-    links = list({("https://vide-greniers.org" + a["href"]) for a in master_soup.find_all("a", href=True) if "/evenement/" in a["href"]})
+    master_soup = BeautifulSoup(fetch_page_content(MASTER_URL), "html.parser")
+    links = list({
+        requests.compat.urljoin("https://vide-greniers.org", a["href"])
+        for a in master_soup.find_all("a", href=True) if "/evenement/" in a["href"]
+    })
     print(f"[{len(links)}] Found event links.")
 
     manifs = []
     for link in links:
         print(f"\nScraping: {link}")
         try:
-            page_html = fetch_page_content(link)
-            soup = BeautifulSoup(page_html, "html.parser")
+            soup = BeautifulSoup(fetch_page_content(link), "html.parser")
+            address = extract_address(soup)
             manif = {
                 "Titre": extract_title(soup),
                 "Exposants": extract_exposants(soup),
-                "Adresse": extract_address(soup),
-                "Ville": extract_ville_from_address(extract_address(soup)),
+                "Adresse": address,
+                "Ville": extract_ville_from_address(address),
                 "ManifDate": extract_date(soup),
                 "ManifLink": link
             }
@@ -224,8 +202,10 @@ def main():
         except Exception as e:
             print(f"Error extracting {link}: {e}")
 
-    grouped_events = group_and_sort(manifs)
-    update_jsonhosting(JSON_URL, EDIT_KEY, grouped_events)
+    if not manifs:
+        raise SystemExit("❌ No events scraped; keeping the existing data.")
+    if not update_gist(group_and_sort(manifs)):
+        raise SystemExit(1)
     print("\n✅ [SkyScrap] Scraping complete.")
 
 if __name__ == "__main__":
