@@ -71,6 +71,7 @@ jobs:
 
       - name: 8.Run SkyScraper
         env:
-          EDIT_KEY: ${{ secrets.JSONHOST_EDIT_KEY }}
-          MASTER_URL: ${{ env.MASTER_URL }}
+          MASTER_URL: ${{ vars.MASTER_URL }}
+          GIST_ID: ${{ secrets.GIST_ID }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}                  
         run: python skyscra.py
