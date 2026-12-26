@@ -40,37 +40,29 @@ MONTH_FR = {
 # ============================================
 # JSONHOSTING API HANDLER 
 # ============================================
+def update_jsonhosting(json_url: str, edit_key: str, data: dict) -> bool:
+    payload = json.dumps(data, ensure_ascii=False)
 
-def update_jsonhosting(json_url: str, edit_key: str, data: dict, retries: int = 2, delay: int = 5):
-    if not edit_key:
-        raise ValueError("❌ EDIT_KEY is missing or empty. Please set it as an environment variable.")
+    with open("events.json", "w", encoding="utf-8") as f:
+        f.write(payload)
 
     headers = {
         "X-Edit-Key": edit_key,
         "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "SkyScrapy/1.0",
     }
 
-    json_payload = json.dumps(data, ensure_ascii=False)
-    
-    for attempt in range(1, retries + 1):
-        try:
-            print(f"\nAttempting to update JSONHosting at: {json_url} (Attempt {attempt}/{retries})")
-            response = requests.patch(json_url, headers=headers, data=json_payload, timeout=15)
-            response.raise_for_status()
-            print(f"[{json_url}]")
-            print("✅ Successfully updated JSON on jsonhosting.com")
-            return True
-
-        except requests.exceptions.RequestException as e:
-            print(f"❌ Update failed on attempt {attempt}: {e}")
-            if hasattr(response, "text") and response.text:
-                print(f"Response (truncated): {response.text[:300]}")
-            if attempt < retries:
-                print(f"Retrying in {delay} seconds...")
-                time.sleep(delay)
-            else:
-                print("❌ All attempts failed.")
-                return False
+    try:
+        response = requests.patch(json_url, headers=headers,
+                                  data=payload.encode("utf-8"), timeout=15)
+        response.raise_for_status()
+        print("✅ Successfully updated JSON on jsonhosting.com")
+        return True
+    except requests.exceptions.RequestException as e:
+        print(f"❌ Update failed: {e}")
+        print("Data saved locally in events.json")
+        return False
 
 # ===============================================
 #  DATE UTILITIES
